@@ -1,0 +1,20 @@
+name: Sample configuration
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check cache names, precision flags and bundled inputs
+        run: |
+          git submodule status
+          clang++ -std=c++11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/config.cpp -o /tmp/tiny-config
+          /tmp/tiny-config
+          /tmp/tiny-config 2.jpg
+          /tmp/tiny-config 3.jpg

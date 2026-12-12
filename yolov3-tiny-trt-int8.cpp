@@ -17,6 +17,7 @@
 #include "argsParser.h"
 #include "logger.h"
 #include "common.h"
+#include "sample_config.h"
 
 using namespace std;
 using namespace nvinfer1;
@@ -30,9 +31,10 @@ using namespace cv;
 samplesCommon::Args gArgs;
 
 // Res params
-string onnxFile = "F:/TensorRT-6.0.1.5/data/v3tiny/yolov3-tiny.onnx";
-string engineFile = "F:/TensorRT-6.0.1.5/data/v3tiny/yolov3-tiny.trt";
-string calibFile = "F:/TensorRT-6.0.1.5/data/v3tiny/calibaration.txt";
+string onnxFile = "yolov3-tiny.onnx";
+const auto sampleMode = tiny_sample::Mode::int8;
+const string engineFile = tiny_sample::engine_path(onnxFile, sampleMode);
+string calibFile = "calibaration.txt";
 
 vector<string> labels = { "abnormal" };
 const int Classes = 13;
@@ -158,6 +160,10 @@ namespace nvinfer1 {
 		{
 			//cout << imgPaths[j] << endl;
 			Mat img = cv::imread(imgPaths[j]);
+			if (img.empty()) {
+				std::cerr << "Cannot decode calibration image " << imgPaths[j] << std::endl;
+				return false;
+			}
 			vector<float>inputData = prepareImage(img);
 			cout << inputData.size() << endl;
 			cout << inputCount << endl;
@@ -406,21 +412,29 @@ bool readTrtFile(const std::string& engineFile, //引擎文件的名字
 	nvinfer1::IRuntime* trtRuntime;
 	nvonnxparser::IPluginFactory* onnxPlugin = createPluginFactory(gLogger.getTRTLogger()); //
 	file.open(engineFile, ios::binary | ios::in);
+	if (!file) return false;
 	file.seekg(0, ios::end);
-	int length = file.tellg();
+	const std::streamoff length = file.tellg();
+	if (length <= 0) return false;
 	//cout << "length:" << length << endl;
 	file.seekg(0, ios::beg);
 	std::unique_ptr<char[]> data(new char[length]);
-	file.read(data.get(), length);
+	if (!file.read(data.get(), length)) return false;
 	file.close();
 	cout << "load engine done" << endl;
 	std::cout << "deserializing" << endl;
 	trtRuntime = createInferRuntime(gLogger.getTRTLogger());
+	if (!trtRuntime) return false;
 	ICudaEngine* engine = trtRuntime->deserializeCudaEngine(data.get(), length, onnxPlugin);
+	if (!engine) {
+		trtRuntime->destroy();
+		return false;
+	}
 	cout << "deserialize done" << endl;
 	trtModelStream = engine->serialize();
-
-	return true;
+	engine->destroy();
+	trtRuntime->destroy();
+	return trtModelStream != nullptr;
 }
 
 
@@ -457,14 +471,13 @@ bool onnxToTRTModel(const std::string& modelFile, // onnx文件的名字
 	builder->setMaxWorkspaceSize(1 << 30);
 
 	nvinfer1::int8EntroyCalibrator *calibrator = nullptr;
-	if (calibFile.size()>0) calibrator = new nvinfer1::int8EntroyCalibrator(BATCH_SIZE, calibFile, "F:/TensorRT-6.0.1.5/data/v3tiny/calib.table");
+	if (calibFile.size()>0) calibrator = new nvinfer1::int8EntroyCalibrator(BATCH_SIZE, calibFile, onnxFile + ".int8.calib.table");
 
 
-	//builder->setFp16Mode(true);
 	std::cout << "setInt8Mode" << std::endl;
 	if (!builder->platformHasFastInt8())
 		std::cout << "Notice: the platform do not has fast for int8" << std::endl;
-	builder->setInt8Mode(true);
+	tiny_sample::configure_precision(*builder, sampleMode);
 	builder->setInt8Calibrator(calibrator);
 	/*if (gArgs.runInInt8)
 	{
@@ -474,7 +487,7 @@ bool onnxToTRTModel(const std::string& modelFile, // onnx文件的名字
 	cout << "start building engine" << endl;
 	ICudaEngine* engine = builder->buildCudaEngine(*network);
 	cout << "build engine done" << endl;
-	assert(engine);
+	if (!engine) return false;
 	if (calibrator) {
 		delete calibrator;
 		calibrator = nullptr;
@@ -521,7 +534,7 @@ inline unsigned int getElementSize(nvinfer1::DataType t)
 }
 
 //执行前向推理
-void doInferenceFrieza(IHostMemory* trtModelStream)
+void doInferenceFrieza(IHostMemory* trtModelStream, cv::Mat img)
 {
 	//get engine
 	assert(trtModelStream != nullptr);
@@ -573,7 +586,6 @@ void doInferenceFrieza(IHostMemory* trtModelStream)
 	int index = 1,
 		batchCount = 0;
 
-	cv::Mat img = cv::imread("F:/TensorRT-6.0.1.5/data/v3tiny/1.jpg");
 	inputImgs.push_back(img);
 	auto t_start_pre = std::chrono::high_resolution_clock::now();
 	vector<float> curInput = prepareImage(img);
@@ -647,31 +659,26 @@ void doInferenceFrieza(IHostMemory* trtModelStream)
 
 }
 
-int main()
+int main(int argc, char** argv)
 {
-	// read imgs list
-
-	// create a TensorRT model from the onnx model and serialize it to a stream
+	if (argc > 2) {
+		std::cerr << "Usage: " << argv[0] << " [image]" << std::endl;
+		return 1;
+	}
+	const auto imagePath = tiny_sample::image_path(argc, argv);
+	cv::Mat img = cv::imread(imagePath);
+	if (img.empty()) {
+		std::cerr << "Cannot decode image " << imagePath << std::endl;
+		return 1;
+	}
 	IHostMemory* trtModelStream{ nullptr };
-
-	// create and load engine
-	fstream existEngine;
-	existEngine.open(engineFile, ios::in);
-	if (existEngine)
-	{
-		readTrtFile(engineFile, trtModelStream);
-		assert(trtModelStream != nullptr);
+	const bool cached = std::ifstream(engineFile, std::ios::binary).good();
+	const bool ok = cached ? readTrtFile(engineFile, trtModelStream)
+	                       : onnxToTRTModel(onnxFile, engineFile, trtModelStream);
+	if (!ok || !trtModelStream) {
+		std::cerr << "Failed to " << (cached ? "load " : "build ") << engineFile << std::endl;
+		return 1;
 	}
-	else
-	{
-		onnxToTRTModel(onnxFile, engineFile, trtModelStream);
-		assert(trtModelStream != nullptr);
-	}
-
-	//onnxToTRTModel(onnxFile, engineFile, trtModelStream);
-	gArgs.runInInt8 = true;
-	//do inference
-	doInferenceFrieza(trtModelStream);
-
+	doInferenceFrieza(trtModelStream, img);
 	return 0;
 }
