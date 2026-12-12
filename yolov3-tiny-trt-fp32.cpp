@@ -1,5 +1,10 @@
 #include <algorithm>
-#include <opencv2/opencv.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
+#ifndef TINY_SAMPLE_NO_GUI
+#include <opencv2/highgui.hpp>
+#endif
 #include <assert.h>
 #include <cmath>
 #include <cuda_runtime_api.h>
@@ -12,11 +17,19 @@
 
 #include "NvInfer.h"
 #include "NvOnnxParser.h"
+#if NV_TENSORRT_MAJOR == 6
 #include "NvOnnxParserRuntime.h"
 #include "argsParser.h"
 #include "logger.h"
 #include "common.h"
+#elif NV_TENSORRT_MAJOR == 10
+#include "sample_trt10.h"
+#define CHECK(call) tiny_sample::check_cuda(call)
+#else
+#error "This sample supports TensorRT 6 or 10."
+#endif
 #include "sample_config.h"
+#include "sample_io.h"
 
 using namespace std;
 using namespace nvinfer1;
@@ -25,7 +38,9 @@ using namespace cv;
 
 
 // origin params
+#if NV_TENSORRT_MAJOR == 6
 samplesCommon::Args gArgs;
+#endif
 
 // Res params
 string onnxFile = "yolov3-tiny.onnx";
@@ -253,7 +268,7 @@ vector<float> prepareImage(cv::Mat& img) {
 	auto scaleSize = cv::Size(img.cols * scale, img.rows * scale);
 
 	cv::Mat rgb;
-	cv::cvtColor(img, rgb, CV_BGR2RGB);
+	cv::cvtColor(img, rgb, cv::COLOR_BGR2RGB);
 	cv::Mat resized;
 	cv::resize(rgb, resized, scaleSize, 0, 0, INTER_CUBIC);
 
@@ -281,6 +296,7 @@ vector<float> prepareImage(cv::Mat& img) {
 
 
 // load engine file
+#if NV_TENSORRT_MAJOR == 6
 bool readTrtFile(const std::string& engineFile, //name of the engine file
 	IHostMemory*& trtModelStream)  //output buffer for the TensorRT model
 {
@@ -311,6 +327,7 @@ bool readTrtFile(const std::string& engineFile, //name of the engine file
 	cout << "deserialize done" << endl;
 	trtModelStream = engine->serialize();
 	engine->destroy();
+	onnxPlugin->destroy();
 	trtRuntime->destroy();
 	return trtModelStream != nullptr;
 }
@@ -357,14 +374,15 @@ bool onnxToTRTModel(const std::string& modelFile, // onnx文件的名字
 	// 序列化引擎
 	trtModelStream = engine->serialize();
 
-	// 保存引擎
-	nvinfer1::IHostMemory* data = engine->serialize();
-	std::ofstream file;
-	file.open(filename, std::ios::binary | std::ios::out);
-	cout << "writing engine file..." << endl;
-	file.write((const char*)data->data(), data->size());
-	cout << "save engine file done" << endl;
-	file.close();
+    // Persist exactly the plan we will execute.
+    if (!trtModelStream) return false;
+    std::ofstream file(filename, std::ios::binary);
+    file.write(static_cast<const char*>(trtModelStream->data()), trtModelStream->size());
+    file.close();
+    if (!file) {
+        std::cerr << "Could not write " << filename << std::endl;
+        return false;
+    }
 
 	// 销毁所有相关的东西
 	engine->destroy();
@@ -413,7 +431,8 @@ void doInferenceFrieza(IHostMemory* trtModelStream, cv::Mat img)
 	assert(context != nullptr);
 
 	//读取输入数据到缓冲区管理对象中
-	assert(engine->getNbBindings() == 3);
+	if (!tiny_sample::matches_detector(*engine))
+        throw std::runtime_error("Expected float CHW bindings: 3x416x416, 54x13x13, 54x26x26");
 	void* buffers[3];
 	std::vector<int64_t> bufferSize;
 	int nbBindings = engine->getNbBindings();
@@ -462,24 +481,29 @@ void doInferenceFrieza(IHostMemory* trtModelStream, cv::Mat img)
 	// DMA the input to the GPU,  execute the batch asynchronously, and DMA it back:
 	// 将数据从主机输入缓冲区异步复制到设备输入缓冲区
 	CHECK(cudaMemcpyAsync(buffers[0], curInput.data(), bufferSize[0], cudaMemcpyHostToDevice, stream));
+	CHECK(cudaStreamSynchronize(stream));
 
 	// 执行推理
 	auto t_start = std::chrono::high_resolution_clock::now();
-	context->execute(BATCH_SIZE, buffers);
+	if (!context->execute(BATCH_SIZE, buffers)) {
+            throw std::runtime_error("TensorRT execution failed");
+        }
 	auto t_end = std::chrono::high_resolution_clock::now();
 	float total = std::chrono::duration<float, std::milli>(t_end - t_start).count();
 	std::cout << "Inference take: " << total << " ms." << endl;
 
 	CHECK(cudaMemcpyAsync(out1, buffers[1], bufferSize[1], cudaMemcpyDeviceToHost, stream));
 	CHECK(cudaMemcpyAsync(out2, buffers[2], bufferSize[2], cudaMemcpyDeviceToHost, stream));
-	cudaStreamSynchronize(stream);
+	CHECK(cudaStreamSynchronize(stream));
 
-	float* out = new float[outSize1 + outSize2];
-	out = merge(out1, out2, outSize1, outSize2);
+	std::unique_ptr<float[]> out(merge(out1, out2, outSize1, outSize2));
+    delete[] out1;
+    delete[] out2;
+    const bool headless = tiny_sample::dump_heads(out.get(), outSize1 + outSize2);
 
 	// postprocess
 	auto t_start_post = std::chrono::high_resolution_clock::now();
-	auto boxes = postProcess(img, out);
+	auto boxes = postProcess(img, out.get());
 	auto t_end_post = std::chrono::high_resolution_clock::now();
 	float total_post = std::chrono::duration<float, std::milli>(t_end_post - t_start_post).count();
 	std::cout << "Postprocess take: " << total_post << " ms." << endl;
@@ -508,13 +532,19 @@ void doInferenceFrieza(IHostMemory* trtModelStream, cv::Mat img)
 	// destroy the engine
 	context->destroy();
 	engine->destroy();
+	onnxPlugin->destroy();
 	runtime->destroy();
 
+	if (headless) return;
+#ifndef TINY_SAMPLE_NO_GUI
 	cv::imshow("result", img);
 	cv::imwrite("result-fp32.jpg", img);
 	waitKey(0);
+#endif
 
 }
+
+#endif
 
 int main(int argc, char** argv)
 {
@@ -528,7 +558,19 @@ int main(int argc, char** argv)
 		std::cerr << "Cannot decode image " << imagePath << std::endl;
 		return 1;
 	}
-	IHostMemory* trtModelStream{ nullptr };
+#if NV_TENSORRT_MAJOR == 10
+    try {
+        auto raw = tiny_sample::execute10(onnxFile, sampleMode, prepareImage(img), nullptr);
+        auto boxes = postProcess(img, raw.data());
+        for (const auto& b : boxes)
+            std::cout << b.prob << ", " << b.x << ", " << b.y << ", " << b.w << ", " << b.h << std::endl;
+        tiny_sample::dump_heads(raw.data(), raw.size());
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+#else
+    IHostMemory* trtModelStream{ nullptr };
 	const bool cached = std::ifstream(engineFile, std::ios::binary).good();
 	const bool ok = cached ? readTrtFile(engineFile, trtModelStream)
 	                       : onnxToTRTModel(onnxFile, engineFile, trtModelStream);
@@ -536,6 +578,12 @@ int main(int argc, char** argv)
 		std::cerr << "Failed to " << (cached ? "load " : "build ") << engineFile << std::endl;
 		return 1;
 	}
-	doInferenceFrieza(trtModelStream, img);
-	return 0;
+	try {
+        doInferenceFrieza(trtModelStream, img);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+#endif
+    return 0;
 }
