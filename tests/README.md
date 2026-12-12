@@ -61,7 +61,7 @@ The [TensorRT 10 implementation](../sample_trt10.h) uses the [named tensor API](
 The tests used one NVIDIA B200, driver 580.173.02, Linux x86-64, GCC 11.4 and OpenCV 4.5.4. Both C++ files compiled and linked against each SDK.
 
 - TensorRT 10.13.3.9 (NVIDIA's CUDA 12.9 packages, CUDA 12.8 toolkit on the host) ran both programs. The controlled model used four generated calibration images. Maximum absolute error was 0 for FP32 and 0 for INT8, including cached runs and the INT8 calibration-table rebuild. Both emitted five expected boxes, both replays were bitwise identical, and the missing second image left no output or caches. The inspector showed Float for FP32 and both Float and Int8 for INT8. TensorRT also warned that it ignored Int8 precision on some dequantization layers.
-- TensorRT 6.0.1 with CUDA 10.2 and cuDNN 7.6.5.32 returned false from `platformHasFastInt8()` on this system. The dedicated negative check passed. No TensorRT 6 INT8 engine was built or executed.
+- TensorRT 6.0.1 with CUDA 10.2 and cuDNN 7.6.5.32 parsed the synthetic ONNX graph. The first FP32 build exceeded the test's 600-second timeout. A separate run reached the builder's `trtSmToCask` check and returned `Unsupported SM`. The INT8 capability query `platformHasFastInt8()` returned false. The dedicated negative check verified exit code 1 and no artifacts. Neither TensorRT 6 program completed inference on the B200. Use a GPU supported by that SDK to test the legacy inference paths.
 
 ### A second check with pretrained convolutions
 

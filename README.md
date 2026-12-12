@@ -2,6 +2,8 @@
 
 This C++ example takes a 416 × 416 RGB image and decodes two 13-class YOLOv3-tiny heads. The original checkpoint and calibration images are absent. You can still [run both programs on known inputs and check every output](tests/README.md).
 
+On an NVIDIA B200, use [TensorRT 10.13.3](tests/README.md#gpu-observations-on-2026-12-12). Both programs ran on that combination. TensorRT 6.0.1 rejected the B200 during FP32 engine construction and reported no fast INT8 support.
+
 | Source | TensorRT 6 | TensorRT 10 |
 | --- | --- | --- |
 | [FP32](yolov3-tiny-trt-fp32.cpp) | Implicit batch, FP16 and INT8 disabled | Explicit batch, TF32 and FP16 disabled |
