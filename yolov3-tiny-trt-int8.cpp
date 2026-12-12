@@ -1,9 +1,13 @@
 #include <algorithm>
-#include <opencv2/opencv.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
+#ifndef TINY_SAMPLE_NO_GUI
+#include <opencv2/highgui.hpp>
+#endif
 #include <assert.h>
 #include <cmath>
 #include <cuda_runtime_api.h>
-#include "EntropyCalibrator.h"
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -13,10 +17,19 @@
 
 #include "NvInfer.h"
 #include "NvOnnxParser.h"
+#if NV_TENSORRT_MAJOR == 6
 #include "NvOnnxParserRuntime.h"
 #include "argsParser.h"
 #include "logger.h"
 #include "common.h"
+#elif NV_TENSORRT_MAJOR == 10
+#include "sample_trt10.h"
+#define CHECK(call) tiny_sample::check_cuda(call)
+#else
+#error "This sample supports TensorRT 6 or 10."
+#endif
+#include "sample_config.h"
+#include "sample_io.h"
 
 using namespace std;
 using namespace nvinfer1;
@@ -27,12 +40,15 @@ using namespace cv;
 #include <string>
 
 // origin params
+#if NV_TENSORRT_MAJOR == 6
 samplesCommon::Args gArgs;
+#endif
 
 // Res params
-string onnxFile = "F:/TensorRT-6.0.1.5/data/v3tiny/yolov3-tiny.onnx";
-string engineFile = "F:/TensorRT-6.0.1.5/data/v3tiny/yolov3-tiny.trt";
-string calibFile = "F:/TensorRT-6.0.1.5/data/v3tiny/calibaration.txt";
+string onnxFile = "yolov3-tiny.onnx";
+const auto sampleMode = tiny_sample::Mode::int8;
+const string engineFile = tiny_sample::engine_path(onnxFile, sampleMode);
+string calibFile = "calibaration.txt";
 
 vector<string> labels = { "abnormal" };
 const int Classes = 13;
@@ -58,7 +74,7 @@ vector<float> prepareImage(cv::Mat& img) {
 	auto scaleSize = cv::Size(img.cols * scale, img.rows * scale);
 
 	cv::Mat rgb;
-	cv::cvtColor(img, rgb, CV_BGR2RGB);
+	cv::cvtColor(img, rgb, cv::COLOR_BGR2RGB);
 	cv::Mat resized;
 	cv::resize(rgb, resized, scaleSize, 0, 0, INTER_CUBIC);
 
@@ -85,21 +101,28 @@ vector<float> prepareImage(cv::Mat& img) {
 }
 
 namespace nvinfer1 {
-	class int8EntroyCalibrator : public nvinfer1::IInt8EntropyCalibrator {
+#if NV_TENSORRT_MAJOR == 10
+    // Calibrate before layer fusion on the modern path.
+    using SampleCalibrationBase = IInt8MinMaxCalibrator;
+#else
+    using SampleCalibrationBase = IInt8EntropyCalibrator;
+#endif
+    class SampleInt8Calibrator : public SampleCalibrationBase {
 	public:
-		int8EntroyCalibrator(const int &bacthSize,
+		SampleInt8Calibrator(const int &bacthSize,
 			const std::string &imgPath,
 			const std::string &calibTablePath);
 
-		virtual ~int8EntroyCalibrator();
+		virtual ~SampleInt8Calibrator();
+		bool failed() const { return invalidBatch; }
 
-		int getBatchSize() const override { return batchSize; }
+		int getBatchSize() const noexcept override { return batchSize; }
 
-		bool getBatch(void *bindings[], const char *names[], int nbBindings) override;
+		bool getBatch(void *bindings[], const char *names[], int nbBindings) noexcept override;
 
-		const void *readCalibrationCache(std::size_t &length) override;
+		const void *readCalibrationCache(std::size_t &length) noexcept override;
 
-		void writeCalibrationCache(const void *ptr, std::size_t length) override;
+		void writeCalibrationCache(const void *ptr, std::size_t length) noexcept override;
 
 	private:
 
@@ -117,21 +140,24 @@ namespace nvinfer1 {
 
 
 
-		bool readCache;
+		bool invalidBatch = false;
 		std::vector<char> calibrationCache;
 	};
 
-	int8EntroyCalibrator::int8EntroyCalibrator(const int &bacthSize, const std::string &imgPath,
+	SampleInt8Calibrator::SampleInt8Calibrator(const int &bacthSize, const std::string &imgPath,
 		const std::string &calibTablePath) :batchSize(bacthSize), calibTablePath(calibTablePath), imageIndex(0), forwardFace(
 			false) {
 		int inputChannel = 3;
 		int inputH = 416;
 		int inputW = 416;
 		inputCount = bacthSize*inputChannel*inputH*inputW;
-		std::fstream f(imgPath);
+		std::ifstream f(imgPath);
 		if (f.is_open()) {
 			std::string temp;
-			while (std::getline(f, temp)) imgPaths.push_back(temp);
+			while (std::getline(f, temp)) {
+                if (!temp.empty() && temp.back() == '\r') temp.pop_back();
+                if (!temp.empty()) imgPaths.push_back(temp);
+            }
 		}
 		int len = imgPaths.size();
 		for (int i = 0; i < len; i++) {
@@ -141,16 +167,25 @@ namespace nvinfer1 {
 		CHECK(cudaMalloc(&deviceInput, inputCount * sizeof(float)));
 	}
 
-	int8EntroyCalibrator::~int8EntroyCalibrator() {
-		CHECK(cudaFree(deviceInput));
+	SampleInt8Calibrator::~SampleInt8Calibrator() {
+		cudaFree(deviceInput);
 		if (batchData)
 			delete[] batchData;
 	}
 
-	bool int8EntroyCalibrator::getBatch(void **bindings, const char **names, int nbBindings) {
+	bool SampleInt8Calibrator::getBatch(void **bindings, const char **names, int nbBindings) noexcept try {
+        if (nbBindings != 1 || batchSize != 1) {
+            invalidBatch = true;
+            return false;
+        }
 		cout << imageIndex << " " << batchSize << endl;
 		cout << imgPaths.size() << endl;
-		if (imageIndex + batchSize > int(imgPaths.size()))
+		if (imgPaths.empty()) {
+            std::cerr << "No calibration images and no usable cache" << std::endl;
+            invalidBatch = true;
+            return false;
+        }
+        if (imageIndex + batchSize > imgPaths.size())
 			return false;
 		// load batch
 		float* ptr = batchData;
@@ -158,12 +193,18 @@ namespace nvinfer1 {
 		{
 			//cout << imgPaths[j] << endl;
 			Mat img = cv::imread(imgPaths[j]);
+			if (img.empty()) {
+				invalidBatch = true;
+				std::cerr << "Cannot decode calibration image " << imgPaths[j] << std::endl;
+				return false;
+			}
 			vector<float>inputData = prepareImage(img);
 			cout << inputData.size() << endl;
 			cout << inputCount << endl;
 			if ((int)(inputData.size()) != inputCount)
 			{
-				std::cout << "InputSize error. check include/ctdetConfig.h" << std::endl;
+				invalidBatch = true;
+				std::cout << "Invalid calibration input size" << std::endl;
 				return false;
 			}
 			assert(inputData.size() == inputCount);
@@ -174,27 +215,38 @@ namespace nvinfer1 {
 			std::cout << "load image " << imgPaths[j] << "  " << (j + 1)*100. / imgPaths.size() << "%" << std::endl;
 		}
 		imageIndex += batchSize;
-		CHECK(cudaMemcpy(deviceInput, batchData, inputCount * sizeof(float), cudaMemcpyHostToDevice));
+		if (cudaMemcpy(deviceInput, batchData, inputCount * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            invalidBatch = true;
+            return false;
+        }
 		bindings[0] = deviceInput;
 		return true;
-	}
-	const void* int8EntroyCalibrator::readCalibrationCache(std::size_t &length)
+    } catch (const std::exception& e) {
+        invalidBatch = true;
+        std::cerr << "Calibration error: " << e.what() << std::endl;
+        return false;
+    }
+    const void* SampleInt8Calibrator::readCalibrationCache(std::size_t &length) noexcept
 	{
 		calibrationCache.clear();
 		std::ifstream input(calibTablePath, std::ios::binary);
 		input >> std::noskipws;
-		if (readCache && input.good())
+		if (input.good())
 			std::copy(std::istream_iterator<char>(input), std::istream_iterator<char>(),
 				std::back_inserter(calibrationCache));
 
 		length = calibrationCache.size();
+        if (length) cout << "Loaded calibration cache " << calibTablePath << endl;
 		return length ? &calibrationCache[0] : nullptr;
 	}
 
-	void int8EntroyCalibrator::writeCalibrationCache(const void *cache, std::size_t length)
+	void SampleInt8Calibrator::writeCalibrationCache(const void *cache, std::size_t length) noexcept
 	{
+		if (invalidBatch) return;
 		std::ofstream output(calibTablePath, std::ios::binary);
-		output.write(reinterpret_cast<const char*>(cache), length);
+        output.write(reinterpret_cast<const char*>(cache), length);
+        output.close();
+        if (!output) invalidBatch = true;
 	}
 }
 
@@ -398,6 +450,7 @@ vector<DetectionRes> postProcess(cv::Mat& image, float * output) {
 
 
 // 加载TensorRT引擎文件
+#if NV_TENSORRT_MAJOR == 6
 bool readTrtFile(const std::string& engineFile, //引擎文件的名字
 	IHostMemory*& trtModelStream)  //TensorRT模型的输出Buffer
 {
@@ -406,21 +459,30 @@ bool readTrtFile(const std::string& engineFile, //引擎文件的名字
 	nvinfer1::IRuntime* trtRuntime;
 	nvonnxparser::IPluginFactory* onnxPlugin = createPluginFactory(gLogger.getTRTLogger()); //
 	file.open(engineFile, ios::binary | ios::in);
+	if (!file) return false;
 	file.seekg(0, ios::end);
-	int length = file.tellg();
+	const std::streamoff length = file.tellg();
+	if (length <= 0) return false;
 	//cout << "length:" << length << endl;
 	file.seekg(0, ios::beg);
 	std::unique_ptr<char[]> data(new char[length]);
-	file.read(data.get(), length);
+	if (!file.read(data.get(), length)) return false;
 	file.close();
 	cout << "load engine done" << endl;
 	std::cout << "deserializing" << endl;
 	trtRuntime = createInferRuntime(gLogger.getTRTLogger());
+	if (!trtRuntime) return false;
 	ICudaEngine* engine = trtRuntime->deserializeCudaEngine(data.get(), length, onnxPlugin);
+	if (!engine) {
+		trtRuntime->destroy();
+		return false;
+	}
 	cout << "deserialize done" << endl;
 	trtModelStream = engine->serialize();
-
-	return true;
+	engine->destroy();
+	onnxPlugin->destroy();
+	trtRuntime->destroy();
+	return trtModelStream != nullptr;
 }
 
 
@@ -431,10 +493,13 @@ bool onnxToTRTModel(const std::string& modelFile, // onnx文件的名字
 {
 	// 创建builder
 	IBuilder* builder = createInferBuilder(gLogger.getTRTLogger());
-	assert(builder != nullptr);
+	if (!builder) return false;
+	if (!builder->platformHasFastInt8()) {
+		std::cerr << "TensorRT 6 platformHasFastInt8() returned false" << std::endl;
+		builder->destroy();
+		return false;
+	}
 	nvinfer1::INetworkDefinition* network = builder->createNetwork();
-
-	if (!builder->platformHasFastInt8()) return false;
 
 	// 解析ONNX模型
 	auto parser = nvonnxparser::createParser(*network, gLogger.getTRTLogger());
@@ -456,15 +521,12 @@ bool onnxToTRTModel(const std::string& modelFile, // onnx文件的名字
 	builder->setMaxBatchSize(BATCH_SIZE);
 	builder->setMaxWorkspaceSize(1 << 30);
 
-	nvinfer1::int8EntroyCalibrator *calibrator = nullptr;
-	if (calibFile.size()>0) calibrator = new nvinfer1::int8EntroyCalibrator(BATCH_SIZE, calibFile, "F:/TensorRT-6.0.1.5/data/v3tiny/calib.table");
+	nvinfer1::SampleInt8Calibrator *calibrator = nullptr;
+	if (calibFile.size()>0) calibrator = new nvinfer1::SampleInt8Calibrator(BATCH_SIZE, calibFile, onnxFile + ".int8.calib.table");
 
 
-	//builder->setFp16Mode(true);
 	std::cout << "setInt8Mode" << std::endl;
-	if (!builder->platformHasFastInt8())
-		std::cout << "Notice: the platform do not has fast for int8" << std::endl;
-	builder->setInt8Mode(true);
+	tiny_sample::configure_precision(*builder, sampleMode);
 	builder->setInt8Calibrator(calibrator);
 	/*if (gArgs.runInInt8)
 	{
@@ -474,25 +536,30 @@ bool onnxToTRTModel(const std::string& modelFile, // onnx文件的名字
 	cout << "start building engine" << endl;
 	ICudaEngine* engine = builder->buildCudaEngine(*network);
 	cout << "build engine done" << endl;
-	assert(engine);
-	if (calibrator) {
-		delete calibrator;
-		calibrator = nullptr;
-	}
+    const bool invalidCalibration = calibrator && calibrator->failed();
+    delete calibrator;
+    if (invalidCalibration || !engine) {
+        if (engine) engine->destroy();
+        parser->destroy();
+        network->destroy();
+        builder->destroy();
+        return false;
+    }
 	// 销毁模型解释器
 	parser->destroy();
 
 	// 序列化引擎
 	trtModelStream = engine->serialize();
 
-	// 保存引擎
-	nvinfer1::IHostMemory* data = engine->serialize();
-	std::ofstream file;
-	file.open(filename, std::ios::binary | std::ios::out);
-	cout << "writing engine file..." << endl;
-	file.write((const char*)data->data(), data->size());
-	cout << "save engine file done" << endl;
-	file.close();
+    // Persist exactly the plan we will execute.
+    if (!trtModelStream) return false;
+    std::ofstream file(filename, std::ios::binary);
+    file.write(static_cast<const char*>(trtModelStream->data()), trtModelStream->size());
+    file.close();
+    if (!file) {
+        std::cerr << "Could not write " << filename << std::endl;
+        return false;
+    }
 
 	// 销毁所有相关的东西
 	engine->destroy();
@@ -521,7 +588,7 @@ inline unsigned int getElementSize(nvinfer1::DataType t)
 }
 
 //执行前向推理
-void doInferenceFrieza(IHostMemory* trtModelStream)
+void doInferenceFrieza(IHostMemory* trtModelStream, cv::Mat img)
 {
 	//get engine
 	assert(trtModelStream != nullptr);
@@ -541,7 +608,8 @@ void doInferenceFrieza(IHostMemory* trtModelStream)
 	assert(context != nullptr);
 
 	//读取输入数据到缓冲区管理对象中
-	assert(engine->getNbBindings() == 3);
+	if (!tiny_sample::matches_detector(*engine))
+        throw std::runtime_error("Expected float CHW bindings: 3x416x416, 54x13x13, 54x26x26");
 	void* buffers[3];
 	std::vector<int64_t> bufferSize;
 	int nbBindings = engine->getNbBindings();
@@ -573,7 +641,6 @@ void doInferenceFrieza(IHostMemory* trtModelStream)
 	int index = 1,
 		batchCount = 0;
 
-	cv::Mat img = cv::imread("F:/TensorRT-6.0.1.5/data/v3tiny/1.jpg");
 	inputImgs.push_back(img);
 	auto t_start_pre = std::chrono::high_resolution_clock::now();
 	vector<float> curInput = prepareImage(img);
@@ -591,12 +658,15 @@ void doInferenceFrieza(IHostMemory* trtModelStream)
 	// DMA the input to the GPU,  execute the batch asynchronously, and DMA it back:
 	// 将数据从主机输入缓冲区异步复制到设备输入缓冲区
 	CHECK(cudaMemcpyAsync(buffers[0], curInput.data(), bufferSize[0], cudaMemcpyHostToDevice, stream));
+	CHECK(cudaStreamSynchronize(stream));
 
 	// 执行推理
 
 	auto t_start = std::chrono::high_resolution_clock::now();
 	for (int i = 0; i < 20; i++) {
-		context->execute(BATCH_SIZE, buffers);
+		if (!context->execute(BATCH_SIZE, buffers)) {
+            throw std::runtime_error("TensorRT execution failed");
+        }
 	}
 	auto t_end = std::chrono::high_resolution_clock::now();
 	float total = std::chrono::duration<float, std::milli>(t_end - t_start).count();
@@ -604,14 +674,16 @@ void doInferenceFrieza(IHostMemory* trtModelStream)
 
 	CHECK(cudaMemcpyAsync(out1, buffers[1], bufferSize[1], cudaMemcpyDeviceToHost, stream));
 	CHECK(cudaMemcpyAsync(out2, buffers[2], bufferSize[2], cudaMemcpyDeviceToHost, stream));
-	cudaStreamSynchronize(stream);
+	CHECK(cudaStreamSynchronize(stream));
 
-	float* out = new float[outSize1 + outSize2];
-	out = merge(out1, out2, outSize1, outSize2);
+	std::unique_ptr<float[]> out(merge(out1, out2, outSize1, outSize2));
+    delete[] out1;
+    delete[] out2;
+    const bool headless = tiny_sample::dump_heads(out.get(), outSize1 + outSize2);
 
 	// postprocess
 	auto t_start_post = std::chrono::high_resolution_clock::now();
-	auto boxes = postProcess(img, out);
+	auto boxes = postProcess(img, out.get());
 	auto t_end_post = std::chrono::high_resolution_clock::now();
 	float total_post = std::chrono::duration<float, std::milli>(t_end_post - t_start_post).count();
 	std::cout << "Postprocess take: " << total_post << " ms." << endl;
@@ -640,38 +712,60 @@ void doInferenceFrieza(IHostMemory* trtModelStream)
 	// destroy the engine
 	context->destroy();
 	engine->destroy();
+	onnxPlugin->destroy();
 	runtime->destroy();
 
+	if (headless) return;
+#ifndef TINY_SAMPLE_NO_GUI
 	cv::imshow("result", img);
 	waitKey(0);
+#endif
 
 }
 
-int main()
+#endif
+
+int main(int argc, char** argv)
 {
-	// read imgs list
-
-	// create a TensorRT model from the onnx model and serialize it to a stream
-	IHostMemory* trtModelStream{ nullptr };
-
-	// create and load engine
-	fstream existEngine;
-	existEngine.open(engineFile, ios::in);
-	if (existEngine)
-	{
-		readTrtFile(engineFile, trtModelStream);
-		assert(trtModelStream != nullptr);
+	if (argc > 2) {
+		std::cerr << "Usage: " << argv[0] << " [image]" << std::endl;
+		return 1;
 	}
-	else
-	{
-		onnxToTRTModel(onnxFile, engineFile, trtModelStream);
-		assert(trtModelStream != nullptr);
+	const auto imagePath = tiny_sample::image_path(argc, argv);
+	cv::Mat img = cv::imread(imagePath);
+	if (img.empty()) {
+		std::cerr << "Cannot decode image " << imagePath << std::endl;
+		return 1;
 	}
-
-	//onnxToTRTModel(onnxFile, engineFile, trtModelStream);
-	gArgs.runInInt8 = true;
-	//do inference
-	doInferenceFrieza(trtModelStream);
-
-	return 0;
+#if NV_TENSORRT_MAJOR == 10
+    try {
+        nvinfer1::SampleInt8Calibrator calibration(BATCH_SIZE, calibFile,
+            tiny_sample::cache_prefix10(onnxFile, sampleMode) + ".int8.calib.table");
+        auto raw = tiny_sample::execute10(onnxFile, sampleMode, prepareImage(img),
+                                          &calibration, [&] { return calibration.failed(); });
+        auto boxes = postProcess(img, raw.data());
+        for (const auto& b : boxes)
+            std::cout << b.prob << ", " << b.x << ", " << b.y << ", " << b.w << ", " << b.h << std::endl;
+        tiny_sample::dump_heads(raw.data(), raw.size());
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+#else
+    IHostMemory* trtModelStream{ nullptr };
+	const bool cached = std::ifstream(engineFile, std::ios::binary).good();
+	const bool ok = cached ? readTrtFile(engineFile, trtModelStream)
+	                       : onnxToTRTModel(onnxFile, engineFile, trtModelStream);
+	if (!ok || !trtModelStream) {
+		std::cerr << "Failed to " << (cached ? "load " : "build ") << engineFile << std::endl;
+		return 1;
+	}
+	try {
+        doInferenceFrieza(trtModelStream, img);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+#endif
+    return 0;
 }
